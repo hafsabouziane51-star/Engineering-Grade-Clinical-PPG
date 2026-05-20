@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Engineering-Grade Clinical PPG</title>
+    <style>
+        :root { --accent: #00ff88; --bg: #0a0c10; --card: #161b22; --danger: #ff4d4d; --text-dim: #484f58; }
+        body { 
+            background: var(--bg); color: white; font-family: 'Inter', -apple-system, system-ui, sans-serif;
+            margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh;
+        }
+        #app-card {
+            background: var(--card); width: 380px; padding: 28px; border-radius: 32px;
+            box-shadow: 0 30px 60px rgba(0,0,0,0.5); border: 1px solid #30363d;
+        }
+        .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 30px; }
+        .brand { font-size: 10px; font-weight: 800; letter-spacing: 2px; color: var(--text-dim); text-transform: uppercase; }
+        
+        #bpm-display { font-size: 80px; font-weight: 800; color: var(--accent); line-height: 0.8; margin-bottom: 10px; }
+        #bpm-display span { font-size: 20px; color: var(--text-dim); margin-left: 8px; }
+
+        .metrics-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 20px 0; }
+        .metric-tile { background: #0d1117; padding: 15px; border-radius: 16px; border: 1px solid #21262d; }
+        .tile-label { font-size: 9px; color: var(--text-dim); text-transform: uppercase; margin-bottom: 4px; }
+        .tile-value { font-size: 20px; font-weight: 700; color: #f0f6fc; }
+
+        .viz-box { background: #000; border-radius: 14px; height: 120px; border: 1px solid #30363d; position: relative; overflow: hidden; }
+        canvas { width: 100%; height: 100%; }
+        .viz-overlay { position: absolute; top: 8px; left: 10px; font-size: 8px; color: #30363d; pointer-events: none; }
+
+        .status-footer { margin-top: 25px; }
+        .progress-bg { height: 4px; background: #21262d; border-radius: 2px; margin: 10px 0; }
+        #conf-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.5s ease; }
+        
+        .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 20px; }
+        button { 
+            background: #21262d; border: 1px solid #30363d; color: white; padding: 12px;
+            border-radius: 12px; cursor: pointer; font-size: 11px; font-weight: 600; transition: 0.2s;
+        }
+        button:hover { background: #30363d; }
+        .btn-primary { background: var(--accent); color: #000; border: none; }
+
+        #alert-banner { 
+            background: var(--danger); color: white; padding: 6px; border-radius: 8px;
+            font-size: 10px; font-weight: 800; text-align: center; margin-bottom: 15px;
+            display: none; animation: pulse 1s infinite;
+        }
+        @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.6; } 100% { opacity: 1; } }
+        video { display: none; }
+    </style>
+</head>
+<body>
+
+<div id="app-card">
+    <div id="alert-banner">PHYSIOLOGICAL ALERT: ABNORMAL RANGE</div>
+    <div class="header">
+        <div class="brand">Black-Box PPG v3.0<br><span id="system-status" style="color:var(--accent)">● Operational</span></div>
+        <div id="quality-tag" style="font-size: 9px; color: var(--text-dim)">WAITING...</div>
+    </div>
+
+    <div id="bpm-display">--<span>BPM</span></div>
+
+    <div class="metrics-row">
+        <div class="metric-tile">
+            <div class="tile-label">HRV (RMSSD)</div>
+            <div id="hrv-val" class="tile-value">-- <small style="font-size:10px">ms</small></div>
+        </div>
+        <div class="metric-tile">
+            <div class="tile-label">Confidence</div>
+            <div id="conf-val" class="tile-value">--%</div>
+        </div>
+    </div>
+
+    <div class="viz-box">
+        <div class="viz-overlay">SDPPG ACCELERATION WAVEFORM (SCALED)</div>
+        <canvas id="ppg-wave"></canvas>
+    </div>
+
+    <div class="status-footer">
+        <div class="tile-label" style="display:flex; justify-content:space-between">
+            <span>Signal Reliability Index</span>
+            <span id="sqi-label">0.00</span>
+        </div>
+        <div class="progress-bg"><div id="conf-bar"></div></div>
+    </div>
+
+    <div class="controls">
+        <button onclick="toggleFlash()">Toggle Flash</button>
+        <button class="btn-primary" onclick="downloadSession()">Export CSV</button>
+    </div>
+</div>
+
+<video id="v-src" playsinline></video>
+
+<script id="worker-script" type="javascript/worker">
+    const EPSILON = 1e-8;
+    let buffer = [];
+    let rrIntervals = [];
+    let lastBeatTime = 0;
+
+    // Filter: Butterworth 0.8-3.5Hz
+    const a = [1, -1.82269, 0.83718];
+    const b = [0.00362, 0, -0.00362];
+    let x = [0, 0], y = [0, 0];
+
+    self.onmessage = function(e) {
+        const { val, time } = e.data;
+
+        // 1. Digital Filter Pipeline
+        let filtered = b[0]*val + b[1]*x[0] + b[2]*x[1] - a[1]*y[0] - a[2]*y[1];
+        x[1]=x[0]; x[0]=val; y[1]=y[0]; y[0]=filtered;
+
+        buffer.push(filtered);
+        if(buffer.length > 100) buffer.shift();
+
+        // 2. SDPPG (Second Derivative) Calculation
+        let sdppg = 0;
+        if(buffer.length > 5) {
+            sdppg = buffer[buffer.length-1] - 2*buffer[buffer.length-3] + buffer[buffer.length-5];
+        }
+
+        let result = { type: 'WAVE', raw: filtered, sdppg: sdppg };
+
+        // 3. Robust Peak Detection (Adaptive Threshold)
+        if(buffer.length > 50) {
+            const localWindow = buffer.slice(-50);
+            const localMax = Math.max(...localWindow);
+            const threshold = localMax * 0.7;
+
+            if(filtered > threshold && (time - lastBeatTime > 350)) {
+                const ibi = time - lastBeatTime;
+                
+                // Physiological Gating (40 - 180 BPM range)
+                if(ibi > 333 && ibi < 1500) {
+                    rrIntervals.push(ibi);
+                    if(rrIntervals.length > 12) rrIntervals.shift();
+                    lastBeatTime = time;
+
+                    // Compute BPM via RR averaging
+                    const avgRR = rrIntervals.reduce((a,b)=>a+b, 0) / rrIntervals.length;
+                    const bpm = 60000 / avgRR;
+
+                    // HRV RMSSD Calculation
+                    let rmssd = 0;
+                    if(rrIntervals.length > 2) {
+                        let sumDiffSq = 0;
+                        for(let i=1; i<rrIntervals.length; i++) {
+                            sumDiffSq += Math.pow(rrIntervals[i] - rrIntervals[i-1], 2);
+                        }
+                        rmssd = Math.sqrt(sumDiffSq / (rrIntervals.length - 1));
+                    }
+
+                    // SQI: Skewness (Robust Implementation)
+                    const n = localWindow.length;
+                    const mean = localWindow.reduce((a,b)=>a+b, 0)/n;
+                    const m2 = localWindow.reduce((a,b)=>a+Math.pow(b-mean, 2), 0)/n;
+                    const m3 = localWindow.reduce((a,b)=>a+Math.pow(b-mean, 3), 0)/n;
+                    const skew = m3 / (Math.pow(m2, 1.5) + EPSILON);
+
+                    // Confidence Score (0-100)
+                    const stability = 1 - (Math.sqrt(m2) / (Math.abs(mean) + EPSILON));
+                    const confidence = Math.min(100, Math.max(0, (skew > 0 ? 50 : 20) + (stability * 50)));
+
+                    result = {
+                        type: 'BEAT',
+                        bpm: isFinite(bpm) ? Math.round(bpm) : 0,
+                        hrv: isFinite(rmssd) ? Math.round(rmssd) : 0,
+                        conf: Math.round(confidence),
+                        sqi: skew.toFixed(2),
+                        sdppg: sdppg,
+                        raw: filtered
+                    };
+                }
+            }
+        }
+        self.postMessage(result);
+    };
+</script>
+
+<script>
+    const video = document.getElementById('v-src');
+    const canvas = document.getElementById('ppg-wave');
+    const ctx = canvas.getContext('2d');
+    const bpmText = document.getElementById('bpm-display');
+    const hrvText = document.getElementById('hrv-val');
+    const confText = document.getElementById('conf-val');
+    const confBar = document.getElementById('conf-bar');
+    const sqiLabel = document.getElementById('sqi-label');
+    const alertBanner = document.getElementById('alert-banner');
+    
+    let track = null;
+    let waveBuffer = new Array(100).fill(0);
+    let history = [];
+    let vizScale = 10; // Auto-scaling factor
+
+    const pCanvas = document.createElement('canvas');
+    pCanvas.width = 32; pCanvas.height = 32;
+    const pCtx = pCanvas.getContext('2d', { willReadFrequently: true });
+
+    const blob = new Blob([document.getElementById('worker-script').textContent], {type: 'text/javascript'});
+    const worker = new Worker(URL.createObjectURL(blob));
+
+    async function init() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'environment', width: { ideal: 128 } }, audio: false
+            });
+            video.srcObject = stream;
+            track = stream.getVideoTracks()[0];
+            video.play();
+            loop();
+        } catch (e) { document.getElementById('system-status').innerText = "Sensor Error"; }
+    }
+
+    function loop() {
+        if(video.readyState === video.HAVE_ENOUGH_DATA) {
+            pCtx.drawImage(video, 0, 0, 32, 32);
+            const data = pCtx.getImageData(0, 0, 32, 32).data;
+            let r=0, g=0;
+            for(let i=0; i<data.length; i+=4) { r += data[i]; g += data[i+1]; }
+            
+            const avgR = r / (data.length/4);
+            const avgG = g / (data.length/4);
+
+            if(avgR < 150) {
+                document.getElementById('quality-tag').innerText = "COVER CAMERA";
+                confBar.style.width = '0%';
+            } else {
+                document.getElementById('quality-tag').innerText = "SIGNAL STABLE";
+                worker.postMessage({ val: avgG, time: performance.now() });
+            }
+        }
+        requestAnimationFrame(loop);
+    }
+
+    worker.onmessage = (e) => {
+        const { type, bpm, hrv, conf, sqi, sdppg, raw } = e.data;
+        
+        // Update wave with visual AGC
+        waveBuffer.push(sdppg);
+        if(waveBuffer.length > 100) waveBuffer.shift();
+        
+        // Adjust scale slowly to prevent jumping
+        const maxVal = Math.max(...waveBuffer.map(Math.abs));
+        vizScale = vizScale * 0.9 + (maxVal > 0 ? (40 / maxVal) : 10) * 0.1;
+
+        drawWave();
+        history.push({ t: Date.now(), b: bpm || '', r: raw.toFixed(3) });
+        if(history.length > 3000) history.shift();
+
+        if(type === 'BEAT') {
+            bpmText.innerHTML = `${bpm}<span>BPM</span>`;
+            hrvText.innerHTML = `${hrv}<small style="font-size:10px"> ms</small>`;
+            confText.innerText = `${conf}%`;
+            confBar.style.width = `${conf}%`;
+            sqiLabel.innerText = sqi;
+
+            // Health Alert Logic
+            if(conf > 75 && (bpm > 120 || bpm < 45)) {
+                alertBanner.style.display = 'block';
+            } else {
+                alertBanner.style.display = 'none';
+            }
+        }
+    };
+
+    function drawWave() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.beginPath();
+        ctx.strokeStyle = '#00ff88';
+        ctx.lineWidth = 2.5;
+        ctx.lineJoin = 'round';
+        
+        const step = canvas.width / waveBuffer.length;
+        waveBuffer.forEach((v, i) => {
+            const x = i * step;
+            const y = (canvas.height / 2) - (v * vizScale);
+            if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+    }
+
+    function downloadSession() {
+        const csv = "Timestamp,BPM,RawValue\n" + history.map(h => `${h.t},${h.b},${h.r}`).join("\n");
+        const blob = new Blob([csv], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ppg_session_${Date.now()}.csv`;
+        a.click();
+    }
+
+    async function toggleFlash() {
+        if(!track) return;
+        const s = track.getSettings();
+        try { await track.applyConstraints({ advanced: [{ torch: !s.torch }] }); } catch(e){}
+    }
+
+    init();
+</script>
+</body>
+</html>
